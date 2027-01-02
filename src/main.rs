@@ -1903,6 +1903,9 @@ fn display_notification_backend(title: &str, message: &str, sender: Option<&str>
         }
     }
 
+    #[cfg(target_os = "macos")]
+    notify_as_containing_app();
+
     // Fall back to notify-rust (like Python falls back to desktop-notifier)
     Notification::new()
         .summary(&display_title)
@@ -1952,6 +1955,47 @@ fn try_terminal_notifier(title: &str, message: &str) -> Result<bool> {
         }
         _ => Ok(false), // terminal-notifier not available
     }
+}
+
+/// Post under the name of the app we are bundled in. Otherwise notify-rust posts as
+/// Finder: macOS asks whether "Finder" may send notifications, and ActivityWatch is
+/// missing from System Settings > Notifications.
+#[cfg(target_os = "macos")]
+fn notify_as_containing_app() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(id) = std::env::current_exe()
+            .and_then(|exe| exe.canonicalize())
+            .ok()
+            .and_then(|exe| bundle_identifier(containing_app(&exe)?))
+        else {
+            return; // not in an app, such as a build from source
+        };
+        if let Err(e) = notify_rust::set_application(&id) {
+            log::warn!("Could not send notifications as {}: {}", id, e);
+        }
+    });
+}
+
+/// The outermost `.app`: aw-notify is in `Contents/MacOS` of the aw-qt app, and in
+/// `Contents/Resources/aw-notify` of the Tauri app.
+#[cfg(any(target_os = "macos", test))]
+fn containing_app(exe: &std::path::Path) -> Option<&std::path::Path> {
+    exe.ancestors()
+        .filter(|dir| dir.extension().is_some_and(|ext| ext == "app"))
+        .last()
+}
+
+#[cfg(target_os = "macos")]
+fn bundle_identifier(app: &std::path::Path) -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/defaults")
+        .arg("read")
+        .arg(app.join("Contents/Info"))
+        .arg("CFBundleIdentifier")
+        .output()
+        .ok()?;
+    let id = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (output.status.success() && !id.is_empty()).then_some(id)
 }
 
 fn to_hms(duration: Duration) -> String {
@@ -2439,6 +2483,23 @@ mod tests {
                 .unwrap()
                 .enabled
         );
+    }
+
+    #[test]
+    fn finds_the_app_it_is_bundled_in() {
+        let app = |exe: &str| {
+            containing_app(std::path::Path::new(exe)).map(|app| app.to_str().unwrap().to_string())
+        };
+        let installed = Some("/Applications/ActivityWatch.app".to_string());
+        assert_eq!(
+            app("/Applications/ActivityWatch.app/Contents/MacOS/aw-notify"),
+            installed
+        );
+        assert_eq!(
+            app("/Applications/ActivityWatch.app/Contents/Resources/aw-notify/aw-notify"),
+            installed
+        );
+        assert_eq!(app("/Users/me/aw-notify-rs/target/release/aw-notify"), None);
     }
 
     #[test]
